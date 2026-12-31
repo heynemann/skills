@@ -1,7 +1,7 @@
 # go-http-api
 
 **Ask for a Go API twice and get the same architecture twice: contract first,
-wired by fx, tested against real Postgres, and not done until it passes the
+wired by fx, tested in seconds without Docker, and not done until it passes the
 gate.**
 
 Agents are fast at writing Go services and inconsistent at it: a different
@@ -48,8 +48,8 @@ Cache project reads in Redis.
 | Schema | goose SQL migrations embedded in the binary, run as their own step |
 | Cache, rate limits | go-redis v9: a cache decorator around the repository that keeps serving if Redis fails, plus GCRA rate limiting |
 | Observability | zap logs with request and trace IDs, Prometheus, OpenTelemetry |
-| Tests | testify + mockery, testcontainers, full-app API tests |
-| Tooling | Makefile, golangci-lint v2, distroless Docker image, compose stack, Bruno collection |
+| Tests | testify on in-memory Postgres and Redis, full-app API tests, contract tests against the real servers in containers |
+| Tooling | Makefile, vxlint and vxfmt, distroless Docker image, compose stack, Bruno collection |
 | Auth (opt-in) | JWT bearer via JWKS, enforced from the spec's `security` |
 
 ## What a service looks like
@@ -74,7 +74,8 @@ that touches the database.
 No task counts as finished until all of these pass:
 
 - `make generate` leaves only the changes you intended in `gen/`.
-- `make fmt-check`, `make lint` (zero issues) and `make test` pass.
+- `make fmt-check`, `make lint` (no findings) and `make test` pass, and
+  `make test-integration` passes against real Postgres and Redis.
 - The README's run commands work verbatim from a clean shell.
 - Every new endpoint is called with `curl`, once on its happy path and once on
   an error path.
@@ -83,7 +84,8 @@ No task counts as finished until all of these pass:
 
 ## Requirements
 
-- Go, Docker (for Postgres, Redis and testcontainers) and Node (the Bruno
+- Go, Docker (to run the service locally and for the contract tests; `make
+  test` needs none) and Node (the Bruno
   collection is generated through `npx`).
 
 ## FAQ

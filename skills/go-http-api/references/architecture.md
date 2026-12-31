@@ -17,7 +17,6 @@ cmd/taskmanager/main.go   # signal context + cobra root, nothing else
 gen/                      # ALL generated code, committed, never edited
   go/httpapi/             #   shared types from common.yaml
   go/<feature>api/        #   DTOs + strict server interface for one tag
-  go/<feature>mocks/      #   mockery testify mocks of that feature's interfaces
   bruno/                  #   Bruno collection generated from the spec (bruno.md)
 internal/
   app/app.go              # Modules(): platform + every feature module
@@ -29,7 +28,7 @@ internal/
     auth/                 # optional, see auth.md
   <feature>/              # one package per feature, files by role:
     model.go errors.go service.go repository.go [cache.go] handler.go module.go
-  testkit/                # containers + fx test app
+  testkit/                # in-memory (or container) Postgres + Redis, fx test app
 migrations/               # goose SQL files + embed.go
 ```
 
@@ -146,8 +145,8 @@ var Module = fx.Module("projects",
 )
 ```
 
-Adding a feature touches `internal/app/app.go` (one line), `.mockery.yml`, the
-spec and a codegen config; nothing in `platform/`.
+Adding a feature touches `internal/app/app.go` (one line), the spec and a codegen
+config; nothing in `platform/`.
 
 ## Types per layer
 
