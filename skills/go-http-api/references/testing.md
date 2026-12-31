@@ -1,49 +1,51 @@
 # Testing
 
-| Level | What | Dependencies | Runs under `-short` |
+Product tests run on in-memory doubles: fast, parallel, no Docker, no network.
+The doubles are real enough to test through: [pgmem](https://github.com/shibukawa/pgmem)
+is PostgreSQL 18 compiled to Go, and [miniredis](https://github.com/alicebob/miniredis)
+is a Redis server in the test process. The same contract tests then run against
+the real servers in containers, so a double that behaves differently is caught.
+
+| Level | What | Runs on | Command |
 | --- | --- | --- | --- |
-| Service unit | business rules, pagination math, partial updates | mockery testify mocks + fake `Transactor` | yes |
-| Handler unit | feature error → typed spec response | real service over mocked repository | yes |
-| Repository integration | SQL, constraint → error translation, keyset paging | real Postgres (template clone) | no |
-| API end-to-end | contract (validator), wiring, cache, limiter, auth | full fx graph, Postgres + Redis containers, `app.Test` | no |
+| Service and handler | business rules, partial updates, feature error → typed spec response | the real repository on pgmem | `make test` |
+| API | contract (validator), wiring, middleware, auth | full fx graph on pgmem + miniredis, `app.Test` | `make test` |
+| Contract (`TestContract…`) | what the code relies on from Postgres and Redis: constraint → error, keyset order, cache invalidation, the limiter's Lua script | first the doubles, then real Postgres + Redis in containers | `make test`, then `make test-integration` |
 
-Every feature gets at least: one unit test per service rule, one repository test
-per translated error, one API test per operation's happy path plus its most
-important error. `make test-unit` (`-short`) needs no Docker; `make test` runs
-everything.
+Every feature gets at least: one test per service rule, one contract test per
+translated database error, one API test per operation's happy path plus its most
+important error.
 
-## Mocks: mockery v3, testify template, generated into gen/
+- `make test` is the check before every push. It needs neither Docker nor the
+  network once modules are downloaded. The first run compiles pgmem (about a
+  minute); later runs reuse the build cache.
+- `make test-integration` runs only the `TestContract…` tests, with the
+  `integration` build tag and the race detector. Don't repeat the whole suite in
+  containers: a failure there should point at a difference between a double and
+  the real server. When it does, fix the double or its setup; never skip the test.
+- `make test-race` runs every test with `-race` after a change to concurrent
+  code. It uses the containers too, because pgmem's generated code takes too much
+  memory to compile with the race detector.
 
-`.mockery.yml`
+## No mock expectations
 
-```yaml
-# mockery v3: testify mocks for consumer-declared interfaces -> gen/go/<pkg>mocks
-template: testify
-formatter: goimports
-dir: "gen/go/{{.SrcPackageName}}mocks"
-pkgname: "{{.SrcPackageName}}mocks"
-filename: "{{.InterfaceName | snakecase}}.go"
-structname: "{{.InterfaceName}}"
-force-file-write: true
-packages:
-  example.com/acme/taskmanager/internal/projects:
-    interfaces:
-      Repository: {}
-  example.com/acme/taskmanager/internal/tasks:
-    interfaces:
-      Repository: {}
+Assert the result: the returned value, the stored row, the response. A mock that
+lists expected calls passes when the SQL is wrong and fails when a correct
+refactoring changes the calls. To test a failure the database won't produce on
+demand, embed the interface and override one method:
+
+```go
+type failingUpdate struct{ projects.Repository }
+
+func (failingUpdate) Update(context.Context, *projects.Project) error {
+	return errors.New("connection reset")
+}
 ```
 
-- Mocks are generated code, so they live in `gen/go/<pkg>mocks` (exported
-  package `projectsmocks`, type `Repository`, constructor `NewRepository(t)`
-  which asserts expectations on cleanup).
-- `projectsmocks` imports `projects` (for the model types), so tests importing
-  the mocks must be external test packages: `package projects_test`. All tests
-  in this skill are black-box tests.
-- Add each new consumer-declared interface to `.mockery.yml`, then
-  `make generate-mocks`.
+Generate a mock only when the call itself is the behaviour, such as "charges the
+card once".
 
-## Unit tests
+## Service and handler tests
 
 `internal/projects/service_test.go`
 
@@ -54,67 +56,84 @@ import (
 	"context"
 	"testing"
 
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
-	"example.com/acme/taskmanager/gen/go/projectsmocks"
 	"example.com/acme/taskmanager/internal/platform/pagination"
 	"example.com/acme/taskmanager/internal/projects"
 )
 
-// inlineTx runs fn directly; the transaction boundary itself is covered by integration tests.
-type inlineTx struct{}
-
-func (inlineTx) WithinTx(
-	ctx context.Context,
-	fn func(context.Context) error,
-) error {
-	return fn(ctx)
+func seed(t *testing.T, repo projects.Repository, slugs ...string) []projects.Project {
+	t.Helper()
+	rows := make([]projects.Project, len(slugs))
+	for i, slug := range slugs {
+		rows[i] = projects.Project{Slug: slug, Name: slug, Team: "design"}
+		require.NoError(t, repo.Create(t.Context(), &rows[i]))
+	}
+	return rows
 }
 
 func TestServiceListSetsNextCursorOnlyWhenMoreRowsExist(t *testing.T) {
-	repo := projectsmocks.NewRepository(t)
-	svc := projects.NewService(repo, inlineTx{})
-	rows := make([]projects.Project, 3)
-	for i := range rows {
-		rows[i].ID = uuid.Must(uuid.NewV7())
-	}
+	t.Parallel()
+	repo, tx := newRepo(t)
+	svc := projects.NewService(repo, tx)
+	rows := seed(t, repo, "a1", "b2", "c3")
 	limit := 2
-	repo.EXPECT().List(mock.Anything, uuid.Nil, 3).Return(rows, nil) // asks for limit+1
 
-	page, err := svc.List(context.Background(), nil, &limit)
-
+	first, err := svc.List(t.Context(), nil, &limit)
 	require.NoError(t, err)
-	assert.Len(t, page.Items, 2)
-	assert.Equal(t, pagination.Encode(rows[1].ID), page.NextCursor)
+	assert.Len(t, first.Items, 2)
+	assert.Equal(t, pagination.Encode(rows[1].ID), first.NextCursor) // newest first
+
+	last, err := svc.List(t.Context(), &first.NextCursor, &limit)
+	require.NoError(t, err)
+	assert.Len(t, last.Items, 1)
+	assert.Empty(t, last.NextCursor)
 }
 
 func TestServiceListRejectsForeignCursor(t *testing.T) {
-	svc := projects.NewService(projectsmocks.NewRepository(t), inlineTx{})
+	t.Parallel()
+	svc := projects.NewService(newRepo(t))
 	bad := "not-a-cursor!"
 
-	_, err := svc.List(context.Background(), &bad, nil)
+	_, err := svc.List(t.Context(), &bad, nil)
 
 	assert.ErrorIs(t, err, pagination.ErrInvalidCursor)
 }
 
 func TestServiceUpdateChangesOnlyProvidedFields(t *testing.T) {
-	repo := projectsmocks.NewRepository(t)
-	svc := projects.NewService(repo, inlineTx{})
-	id := uuid.Must(uuid.NewV7())
-	repo.EXPECT().
-		Get(mock.Anything, id).
-		Return(&projects.Project{Slug: "old", Name: "Old", Team: "design"}, nil)
-	repo.EXPECT().Update(mock.Anything, mock.MatchedBy(func(r *projects.Project) bool {
-		return r.Slug == "old" && r.Name == "New" && r.Team == "design"
-	})).Return(nil)
+	t.Parallel()
+	repo, tx := newRepo(t)
+	svc := projects.NewService(repo, tx)
+	id := seed(t, repo, "old")[0].ID
 	name := "New"
 
-	_, err := svc.Update(context.Background(), id, projects.UpdateInput{Name: &name})
-
+	_, err := svc.Update(t.Context(), id, projects.UpdateInput{Name: &name})
 	require.NoError(t, err)
+
+	stored, err := repo.Get(t.Context(), id)
+	require.NoError(t, err)
+	assert.Equal(t, "New", stored.Name)
+	assert.Equal(t, "old", stored.Slug)
+	assert.Equal(t, "design", stored.Team)
+}
+
+type failingUpdate struct{ projects.Repository }
+
+func (failingUpdate) Update(context.Context, *projects.Project) error {
+	return assert.AnError
+}
+
+func TestServiceUpdateReturnsStorageFailure(t *testing.T) {
+	t.Parallel()
+	repo, tx := newRepo(t)
+	svc := projects.NewService(failingUpdate{repo}, tx)
+	id := seed(t, repo, "old")[0].ID
+	name := "New"
+
+	_, err := svc.Update(t.Context(), id, projects.UpdateInput{Name: &name})
+
+	assert.ErrorIs(t, err, assert.AnError)
 }
 ```
 
@@ -124,65 +143,55 @@ func TestServiceUpdateChangesOnlyProvidedFields(t *testing.T) {
 package projects_test
 
 import (
-	"context"
 	"testing"
 
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
 	"example.com/acme/taskmanager/gen/go/projectsapi"
-	"example.com/acme/taskmanager/gen/go/projectsmocks"
 	"example.com/acme/taskmanager/internal/projects"
 )
 
 func TestHandlerMapsFeatureErrorsToSpecResponses(t *testing.T) {
-	repo := projectsmocks.NewRepository(t)
-	h := projects.NewHandler(projects.NewService(repo, inlineTx{}))
-	id := uuid.Must(uuid.NewV7())
-	repo.EXPECT().Delete(mock.Anything, id).Return(projects.ErrHasTasks)
+	t.Parallel()
+	repo, tx := newRepo(t)
+	h := projects.NewHandler(projects.NewService(repo, tx))
+	seed(t, repo, "mobile-app")
 
-	resp, err := h.DeleteProject(
-		context.Background(),
-		projectsapi.DeleteProjectRequestObject{ProjectID: id},
-	)
+	resp, err := h.CreateProject(t.Context(), projectsapi.CreateProjectRequestObject{
+		Body: &projectsapi.CreateProjectJSONRequestBody{Slug: "mobile-app", Name: "B", Team: "x"},
+	})
 
 	require.NoError(t, err)
-	conflict, ok := resp.(projectsapi.DeleteProject409ApplicationProblemPlusJSONResponse)
+	conflict, ok := resp.(projectsapi.CreateProject409ApplicationProblemPlusJSONResponse)
 	require.True(t, ok, "got %T", resp)
 	assert.Equal(t, 409, conflict.Status)
 }
 ```
 
-## Containers: one per package, one database per test
+## The test kit: one server per package, one database per test
 
-`TestMain` starts Postgres 18 and Redis 8 once per package, migrates a template
-database with the real goose migrations, and each test clones it with
-`CREATE DATABASE ... TEMPLATE` (a file copy: milliseconds, fully isolated,
-`t.Parallel()`-safe). Redis is shared: keys contain UUIDv7 ids, and limiter
-tests use their own app with the limiter enabled.
+`TestMain` starts one Postgres per package, applies the real goose migrations
+once, and gives each test its own copy, so tests run in parallel and never see
+each other's rows. The build tag picks what is behind it: pgmem and miniredis by
+default, containers with `-tags integration`. Tests can't tell the difference.
 
 `internal/testkit/testkit.go`
 
 ```go
-// Package testkit starts throwaway Postgres and Redis containers and boots the real fx app.
+// Package testkit gives tests a migrated Postgres, a Redis and the real fx app.
 package testkit
 
 import (
 	"context"
 	"database/sql"
 	"fmt"
-	"net/url"
-	"sync/atomic"
+	"os"
 	"testing"
 
 	"github.com/gofiber/fiber/v3"
-	_ "github.com/jackc/pgx/v5/stdlib"
+	_ "github.com/jackc/pgx/v5/stdlib" // the pgx driver goose migrates through
 	"github.com/pressly/goose/v3"
-	"github.com/testcontainers/testcontainers-go"
-	tcpostgres "github.com/testcontainers/testcontainers-go/modules/postgres"
-	tcredis "github.com/testcontainers/testcontainers-go/modules/redis"
 	"go.uber.org/fx"
 	"go.uber.org/fx/fxtest"
 
@@ -191,57 +200,23 @@ import (
 	"example.com/acme/taskmanager/migrations"
 )
 
-const templateDB = "app_template"
-
-// Env is shared by every test in one package (started in TestMain).
-type Env struct {
-	pg       *tcpostgres.PostgresContainer
-	redis    *tcredis.RedisContainer
-	baseDSN  *url.URL
-	RedisURL string
-	seq      atomic.Int64
-}
-
-// Start runs one Postgres (migrated template database) and one Redis container.
-func Start(ctx context.Context) (*Env, error) {
-	pg, err := tcpostgres.Run(ctx, "postgres:18-alpine",
-		tcpostgres.WithDatabase(templateDB),
-		tcpostgres.WithUsername("test"),
-		tcpostgres.WithPassword("test"),
-		tcpostgres.BasicWaitStrategies(),
-	)
+// Main is called from TestMain.
+//
+//	var env *testkit.Env
+//	func TestMain(m *testing.M) { testkit.Main(m, &env) }
+func Main(m *testing.M, env **Env) {
+	ctx := context.Background()
+	e, err := start(ctx)
 	if err != nil {
-		return nil, err
+		fmt.Fprintln(os.Stderr, "testkit:", err)
+		os.Exit(1)
 	}
-	e := &Env{pg: pg}
-	dsn, err := pg.ConnectionString(ctx, "sslmode=disable")
-	if err != nil {
-		return nil, e.stop(ctx, err)
+	*env = e
+	code := m.Run()
+	if err := e.stop(ctx); err != nil {
+		fmt.Fprintln(os.Stderr, "testkit:", err)
 	}
-	if e.baseDSN, err = url.Parse(dsn); err != nil {
-		return nil, e.stop(ctx, err)
-	}
-	if err := migrate(ctx, dsn); err != nil {
-		return nil, e.stop(ctx, err)
-	}
-	if e.redis, err = tcredis.Run(ctx, "redis:8-alpine"); err != nil {
-		return nil, e.stop(ctx, err)
-	}
-	if e.RedisURL, err = e.redis.ConnectionString(ctx); err != nil {
-		return nil, e.stop(ctx, err)
-	}
-	return e, nil
-}
-
-// Stop terminates the containers.
-func (e *Env) Stop(ctx context.Context) error { return e.stop(ctx, nil) }
-
-func (e *Env) stop(ctx context.Context, cause error) error {
-	if e.redis != nil {
-		_ = testcontainers.TerminateContainer(e.redis)
-	}
-	_ = testcontainers.TerminateContainer(e.pg)
-	return cause
+	os.Exit(code)
 }
 
 func migrate(ctx context.Context, dsn string) error {
@@ -249,7 +224,7 @@ func migrate(ctx context.Context, dsn string) error {
 	if err != nil {
 		return err
 	}
-	defer func() { _ = db.Close() }() // the template must have no open connections to be cloned
+	defer func() { _ = db.Close() }() // the template must have no open connections to be copied
 	p, err := goose.NewProvider(goose.DialectPostgres, db, migrations.FS)
 	if err != nil {
 		return err
@@ -258,42 +233,13 @@ func migrate(ctx context.Context, dsn string) error {
 	return err
 }
 
-// NewDatabase clones the migrated template into a fresh database for t and drops it after.
-// CREATE DATABASE ... TEMPLATE is a file copy: fast, isolated and safe under t.Parallel.
-func (e *Env) NewDatabase(t testing.TB) string {
-	t.Helper()
-	name := fmt.Sprintf("test_%d", e.seq.Add(1))
-	admin := e.dsnFor("postgres")
-	exec(t, admin, fmt.Sprintf("CREATE DATABASE %s TEMPLATE %s", name, templateDB))
-	t.Cleanup(func() { exec(t, admin, fmt.Sprintf("DROP DATABASE %s WITH (FORCE)", name)) })
-	return e.dsnFor(name)
-}
-
-func (e *Env) dsnFor(db string) string {
-	u := *e.baseDSN
-	u.Path = "/" + db
-	return u.String()
-}
-
-func exec(t testing.TB, dsn, stmt string) {
-	t.Helper()
-	db, err := sql.Open("pgx", dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = db.Close() }()
-	if _, err := db.ExecContext(context.Background(), stmt); err != nil {
-		t.Fatalf("%s: %v", stmt, err)
-	}
-}
-
 // NewApp boots the full service graph against a fresh database and returns the public
 // Fiber app for app.Test. Listeners bind to random ports; overrides win over defaults.
 func (e *Env) NewApp(t *testing.T, overrides config.Source, opts ...fx.Option) *fiber.App {
 	t.Helper()
 	src := config.Source{
 		"DB_DSN":                    e.NewDatabase(t),
-		"REDIS_URL":                 e.RedisURL,
+		"REDIS_URL":                 e.NewRedis(t),
 		"HTTP_ADDR":                 "127.0.0.1:0",
 		"ADMIN_ADDR":                "127.0.0.1:0",
 		"HTTP_SHUTDOWN_DRAIN_DELAY": "0s",
@@ -315,48 +261,173 @@ func (e *Env) NewApp(t *testing.T, overrides config.Source, opts ...fx.Option) *
 }
 ```
 
-`internal/testkit/main.go`
+`internal/testkit/memory.go`
 
 ```go
+//go:build !integration
+
 package testkit
 
 import (
 	"context"
-	"flag"
-	"fmt"
-	"os"
+	"errors"
 	"testing"
+
+	"github.com/alicebob/miniredis/v2"
+	"github.com/shibukawa/pgmem"
 )
 
-// Main is called from TestMain. With -short it skips containers so unit tests stay fast.
-// Usage:
-//
-//	var env *testkit.Env
-//	func TestMain(m *testing.M) { testkit.Main(m, &env) }
-func Main(m *testing.M, env **Env) {
-	flag.Parse()
-	if testing.Short() {
-		os.Exit(m.Run())
-	}
-	ctx := context.Background()
-	e, err := Start(ctx)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "testkit:", err)
-		os.Exit(1)
-	}
-	*env = e
-	code := m.Run()
-	_ = e.Stop(ctx)
-	os.Exit(code)
+// Env is shared by every test in one package (started in TestMain).
+type Env struct {
+	template *pgmem.Server
+	migrated *pgmem.Snapshot
 }
 
-// Require skips integration tests under -short.
-func Require(t *testing.T, env *Env) *Env {
-	t.Helper()
-	if env == nil {
-		t.Skip("integration test: needs Docker (run without -short)")
+func start(ctx context.Context) (*Env, error) {
+	server, err := pgmem.Start(ctx, pgmem.Options{Database: "app"})
+	if err != nil {
+		return nil, err
 	}
-	return env
+	if err := migrate(ctx, server.DSN()); err != nil {
+		return nil, errors.Join(err, server.Close())
+	}
+	snapshot, err := server.Snapshot(ctx, pgmem.SnapshotOptions{})
+	if err != nil {
+		return nil, errors.Join(err, server.Close())
+	}
+	return &Env{template: server, migrated: snapshot}, nil
+}
+
+func (e *Env) stop(context.Context) error {
+	return errors.Join(e.migrated.Close(), e.template.Close())
+}
+
+// NewDatabase returns the DSN of t's own copy of the migrated database.
+func (e *Env) NewDatabase(t testing.TB) string {
+	t.Helper()
+	fork, err := e.migrated.Fork(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = fork.Close() })
+	return fork.DSN()
+}
+
+// NewRedis returns the URL of t's own Redis.
+func (*Env) NewRedis(t testing.TB) string {
+	t.Helper()
+	return "redis://" + miniredis.RunT(t).Addr() + "/0"
+}
+```
+
+`internal/testkit/containers.go`
+
+```go
+//go:build integration
+
+package testkit
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"net/url"
+	"sync/atomic"
+	"testing"
+
+	"github.com/testcontainers/testcontainers-go"
+	tcpostgres "github.com/testcontainers/testcontainers-go/modules/postgres"
+	tcredis "github.com/testcontainers/testcontainers-go/modules/redis"
+)
+
+const templateDB = "app_template"
+
+// Env is shared by every test in one package (started in TestMain).
+type Env struct {
+	pg       *tcpostgres.PostgresContainer
+	redis    *tcredis.RedisContainer
+	baseDSN  *url.URL
+	redisURL string
+	seq      atomic.Int64
+}
+
+func start(ctx context.Context) (*Env, error) {
+	e := &Env{}
+	if err := e.run(ctx); err != nil {
+		return nil, errors.Join(err, e.stop(ctx))
+	}
+	return e, nil
+}
+
+func (e *Env) run(ctx context.Context) error {
+	var err error
+	e.pg, err = tcpostgres.Run(ctx, "postgres:18-alpine",
+		tcpostgres.WithDatabase(templateDB),
+		tcpostgres.WithUsername("test"),
+		tcpostgres.WithPassword("test"),
+		tcpostgres.BasicWaitStrategies(),
+	)
+	if err != nil {
+		return err
+	}
+	dsn, err := e.pg.ConnectionString(ctx, "sslmode=disable")
+	if err != nil {
+		return err
+	}
+	if e.baseDSN, err = url.Parse(dsn); err != nil {
+		return err
+	}
+	if err = migrate(ctx, dsn); err != nil {
+		return err
+	}
+	if e.redis, err = tcredis.Run(ctx, "redis:8-alpine"); err != nil {
+		return err
+	}
+	e.redisURL, err = e.redis.ConnectionString(ctx)
+	return err
+}
+
+func (e *Env) stop(context.Context) error {
+	var errs []error
+	if e.redis != nil {
+		errs = append(errs, testcontainers.TerminateContainer(e.redis))
+	}
+	if e.pg != nil {
+		errs = append(errs, testcontainers.TerminateContainer(e.pg))
+	}
+	return errors.Join(errs...)
+}
+
+// NewDatabase returns the DSN of t's own copy of the migrated database.
+func (e *Env) NewDatabase(t testing.TB) string {
+	t.Helper()
+	name := fmt.Sprintf("test_%d", e.seq.Add(1))
+	admin := e.dsnFor("postgres")
+	exec(t, admin, fmt.Sprintf("CREATE DATABASE %s TEMPLATE %s", name, templateDB))
+	t.Cleanup(func() { exec(t, admin, fmt.Sprintf("DROP DATABASE %s WITH (FORCE)", name)) })
+	return e.dsnFor(name)
+}
+
+// NewRedis returns the shared Redis: cache keys contain UUIDv7 ids, so tests don't collide.
+func (e *Env) NewRedis(testing.TB) string { return e.redisURL }
+
+func (e *Env) dsnFor(db string) string {
+	u := *e.baseDSN
+	u.Path = "/" + db
+	return u.String()
+}
+
+func exec(t testing.TB, dsn, stmt string) {
+	t.Helper()
+	db, err := sql.Open("pgx", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	if _, err := db.ExecContext(context.Background(), stmt); err != nil {
+		t.Fatalf("%s: %v", stmt, err)
+	}
 }
 ```
 
@@ -376,7 +447,7 @@ var env *testkit.Env
 func TestMain(m *testing.M) { testkit.Main(m, &env) }
 ```
 
-## Repository integration
+## Repository contract
 
 `internal/projects/repository_test.go`
 
@@ -384,7 +455,6 @@ func TestMain(m *testing.M) { testkit.Main(m, &env) }
 package projects_test
 
 import (
-	"context"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -395,22 +465,24 @@ import (
 
 	"example.com/acme/taskmanager/internal/platform/db"
 	"example.com/acme/taskmanager/internal/projects"
-	"example.com/acme/taskmanager/internal/testkit"
 )
 
-func newRepo(t *testing.T) projects.Repository {
-	e := testkit.Require(t, env)
-	g, err := gorm.Open(postgres.Open(e.NewDatabase(t)), &gorm.Config{Logger: logger.Discard})
+// newRepo returns the real repository on t's own database.
+func newRepo(t *testing.T) (projects.Repository, db.Transactor) {
+	t.Helper()
+	g, err := gorm.Open(postgres.Open(env.NewDatabase(t)), &gorm.Config{Logger: logger.Discard})
 	require.NoError(t, err)
 	sqlDB, err := g.DB()
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = sqlDB.Close() })
-	return projects.NewRepository(db.NewTxManager(g))
+	tm := db.NewTxManager(g)
+	return projects.NewRepository(tm), tm
 }
 
-func TestRepositoryTranslatesDuplicateSlug(t *testing.T) {
+func TestContractRepositoryTranslatesDuplicateSlug(t *testing.T) {
 	t.Parallel()
-	repo, ctx := newRepo(t), context.Background()
+	repo, _ := newRepo(t)
+	ctx := t.Context()
 	require.NoError(
 		t,
 		repo.Create(ctx, &projects.Project{Slug: "mobile-app", Name: "A", Team: "x"}),
@@ -421,9 +493,10 @@ func TestRepositoryTranslatesDuplicateSlug(t *testing.T) {
 	assert.ErrorIs(t, err, projects.ErrSlugTaken)
 }
 
-func TestRepositoryListPagesNewestFirstWithoutGapsOrRepeats(t *testing.T) {
+func TestContractRepositoryListPagesNewestFirstWithoutGapsOrRepeats(t *testing.T) {
 	t.Parallel()
-	repo, ctx := newRepo(t), context.Background()
+	repo, _ := newRepo(t)
+	ctx := t.Context()
 	var created []string
 	for _, slug := range []string{"a1", "b2", "c3", "d4", "e5"} {
 		r := &projects.Project{Slug: slug, Name: slug, Team: "x"}
@@ -445,7 +518,7 @@ func TestRepositoryListPagesNewestFirstWithoutGapsOrRepeats(t *testing.T) {
 }
 ```
 
-## API end-to-end (fxtest + app.Test)
+## API tests (fxtest + app.Test)
 
 The real module graph boots with `fx.Replace(config.Source{...})`; listeners
 bind to `127.0.0.1:0`, and requests go through `app.Test` on the populated
@@ -470,7 +543,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"example.com/acme/taskmanager/internal/platform/config"
-	"example.com/acme/taskmanager/internal/testkit"
 )
 
 func do(t *testing.T, app *fiber.App, method, path, body string) (*http.Response, map[string]any) {
@@ -493,7 +565,7 @@ func do(t *testing.T, app *fiber.App, method, path, body string) (*http.Response
 
 func TestAPIRejectsContractViolationsWithFieldErrors(t *testing.T) {
 	t.Parallel()
-	app := testkit.Require(t, env).NewApp(t, nil)
+	app := env.NewApp(t, nil)
 
 	resp, body := do(t, app, http.MethodPost, "/v1/projects", `{"slug":"Not A Slug","name":"x"}`)
 
@@ -509,7 +581,7 @@ func TestAPIRejectsContractViolationsWithFieldErrors(t *testing.T) {
 
 func TestAPIDuplicateSlugIsProblemConflict(t *testing.T) {
 	t.Parallel()
-	app := testkit.Require(t, env).NewApp(t, nil)
+	app := env.NewApp(t, nil)
 	do(
 		t,
 		app,
@@ -531,9 +603,9 @@ func TestAPIDuplicateSlugIsProblemConflict(t *testing.T) {
 	assert.NotEmpty(t, body["request_id"])
 }
 
-func TestAPIUpdateIsVisibleThroughCache(t *testing.T) {
+func TestContractAPIUpdateIsVisibleThroughCache(t *testing.T) {
 	t.Parallel()
-	app := testkit.Require(t, env).NewApp(t, nil)
+	app := env.NewApp(t, nil)
 	_, created := do(
 		t,
 		app,
@@ -551,9 +623,9 @@ func TestAPIUpdateIsVisibleThroughCache(t *testing.T) {
 	assert.Equal(t, "Curry Palace", got["name"])
 }
 
-func TestAPIRateLimitReturns429Problem(t *testing.T) {
+func TestContractAPIRateLimitReturns429Problem(t *testing.T) {
 	t.Parallel()
-	app := testkit.Require(t, env).NewApp(t, config.Source{
+	app := env.NewApp(t, config.Source{
 		"RATE_LIMIT_ENABLED": "true",
 		"RATE_LIMIT_RATE":    "2",
 		"RATE_LIMIT_BURST":   "2",
@@ -579,10 +651,12 @@ Extra modules or replacements go in the variadic `opts`, e.g.
 ## Rules
 
 - Assert behaviour the client can see (status, body, headers) or the invariant
-  the code exists for; never assert that a mock was called with what the code
-  obviously passes.
+  the code exists for, never which calls were made to get there.
+- Name a test `TestContract…` when it proves something about Postgres or Redis
+  that the code relies on. Those run on the doubles and on the real servers.
 - A test for a bug must fail before the fix. When unsure a test detects
   anything, break the code once and watch it fail.
 - No `time.Sleep` for synchronisation; no shared mutable fixtures across tests;
-  every test creates its own data.
-- Run with `-race` (the Makefile does).
+  every test creates its own data and calls `t.Parallel()`. Test timeouts and
+  retries with `testing/synctest`, away from pgmem and the network.
+- `testkit` is for tests only: production code never imports it.

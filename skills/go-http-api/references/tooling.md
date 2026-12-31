@@ -6,13 +6,14 @@
 go mod init example.com/acme/taskmanager
 go mod edit -go=1.27
 go get -tool github.com/oapi-codegen/oapi-codegen/v2/cmd/oapi-codegen@latest
-go get -tool github.com/vektra/mockery/v3@latest
 ```
 
-`go tool oapi-codegen` / `go tool mockery` then run the versions pinned in
-`go.mod`. goose is used as a library through `taskmanager migrate` (its CLI
-module pulls every database driver). golangci-lint is installed as a binary (its
-maintainers advise against `go tool`); pin the version in CI.
+`go tool oapi-codegen` then runs the version pinned in `go.mod`. goose is used as
+a library through `taskmanager migrate` (its CLI module pulls every database
+driver). `vxlint` and `vxfmt` are release binaries of
+[vxc](https://github.com/versatile-sh/vxc): `make tools` installs the version the
+Makefile pins, checked against its SHA-256, so every developer and CI run the
+same one.
 
 Dependencies by major version. Don't `go get` them one by one: write the code,
 then `go mod tidy` (after scaffold steps 4 and 6):
@@ -28,7 +29,8 @@ github.com/prometheus/client_golang    go.opentelemetry.io/otel (+ /sdk, contrib
 github.com/getkin/kin-openapi          github.com/oapi-codegen/runtime
 github.com/caarlos0/env/v11            github.com/spf13/cobra
 github.com/google/uuid                 golang.org/x/sync
-github.com/stretchr/testify            github.com/testcontainers/testcontainers-go (+ modules/postgres, modules/redis)
+github.com/stretchr/testify            github.com/shibukawa/pgmem  github.com/alicebob/miniredis/v2  (in-memory doubles)
+github.com/testcontainers/testcontainers-go (+ modules/postgres, modules/redis; integration build tag only)
 github.com/puzpuzpuz/xsync/v4          (only when shared state needs a concurrent map/counter; see forbidigo)
 ```
 
@@ -45,6 +47,18 @@ FEATURES := $(basename $(notdir $(filter-out api/codegen/httpapi.yaml,$(wildcard
 BRUNO   := npx -y @usebruno/cli@4.2.1
 REDOCLY := REDOCLY_TELEMETRY=off REDOCLY_SUPPRESS_UPDATE_NOTICE=true npx -y @redocly/cli@2.60.0
 
+# Pinned lint and format binaries (`make tools`), from the release's SHA256SUMS. Bump them together.
+VXC_VERSION := 0.6.1
+VXC_SHA256_linux_amd64  := d6f227858e2bec0d32e8c6fedb530c0fd4bdca58d315c5bfa3f245000e04464b
+VXC_SHA256_linux_arm64  := 09e46f9d9deb7e9d44ffb0dd02c8d99550b03306e1b634137e0d2551117bfa14
+VXC_SHA256_darwin_amd64 := 586f398e425a93868413801482a72ff3986d5e0be47f2738c10e0c73ac9e4060
+VXC_SHA256_darwin_arm64 := cf504d7a49dc3e6973234368d358d602d8a2852cdf7fcdddc71d70c11bec72e4
+GO_PLATFORM := $(shell go env GOHOSTOS)_$(shell go env GOHOSTARCH)
+VXC_NAME    := vxc_$(VXC_VERSION)_$(GO_PLATFORM)
+VXC_DIR     := bin/tools/$(VXC_NAME)
+# Every handwritten Go directory; gen/ belongs to make generate.
+GO_DIRS     := api cmd internal migrations
+
 # Local defaults for run/migrate, matching compose.yaml (`make deps-up`). Anything already set
 # in the environment or on the command line wins; tests ignore these (testkit injects its own).
 PG_PORT    ?= 5432
@@ -55,26 +69,31 @@ export OTEL_TRACES_EXPORTER ?= none
 export LOG_FORMAT           ?= console
 export PG_PORT REDIS_PORT
 
-.PHONY: generate generate-api generate-mocks generate-bruno check-generated build run test test-unit lint fmt fmt-check migrate-up migrate-down migration deps-up compose-up compose-down need-docker need-golangci-lint need-node
+.PHONY: tools generate generate-api generate-bruno check-generated build run test test-integration test-race lint fmt fmt-check migrate-up migrate-down migration deps-up compose-up compose-down need-docker need-vxc need-node
 
 # Prerequisite checks: fail with an install hint instead of "command not found" halfway through.
 need-docker:
 	@docker info >/dev/null 2>&1 || { echo "Docker is not installed or not running: https://docs.docker.com/get-docker/" >&2; exit 1; }
 
-need-golangci-lint:
-	@golangci-lint version 2>/dev/null | grep -q 'version 2\.' || { echo "golangci-lint v2 is required: https://golangci-lint.run/welcome/install/" >&2; exit 1; }
+need-vxc:
+	@test -x $(VXC_DIR)/vxlint || { echo "vxlint and vxfmt $(VXC_VERSION) are missing: run make tools" >&2; exit 1; }
 
 need-node:
 	@command -v npx >/dev/null 2>&1 || { echo "Node.js (npx) is required to generate the Bruno collection: https://nodejs.org/" >&2; exit 1; }
 
-generate: generate-api generate-mocks generate-bruno ## regenerate everything under gen/
+tools: ## install the pinned vxlint and vxfmt into bin/tools
+	@test -n "$(VXC_SHA256_$(GO_PLATFORM))" || { echo "no vxc release for $(GO_PLATFORM)" >&2; exit 1; }
+	@test -x $(VXC_DIR)/vxlint || { set -e; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+	  curl -fsSL -o "$$tmp/vxc.tar.gz" https://github.com/versatile-sh/vxc/releases/download/v$(VXC_VERSION)/$(VXC_NAME).tar.gz; \
+	  got=$$(openssl dgst -sha256 -r "$$tmp/vxc.tar.gz" | cut -d' ' -f1); \
+	  test "$$got" = "$(VXC_SHA256_$(GO_PLATFORM))" || { echo "vxc $(VXC_VERSION): unexpected SHA-256 $$got" >&2; exit 1; }; \
+	  mkdir -p bin/tools; tar -xzf "$$tmp/vxc.tar.gz" -C bin/tools; }
+
+generate: generate-api generate-bruno ## regenerate everything under gen/
 
 generate-api:
 	go tool oapi-codegen -config api/codegen/httpapi.yaml api/common.yaml
 	$(foreach f,$(FEATURES),go tool oapi-codegen -config api/codegen/$(f).yaml api/openapi.yaml &&) true
-
-generate-mocks:
-	go tool mockery
 
 generate-bruno: need-node ## gen/bruno from the spec + api/bruno/environments (see bruno.md)
 	@tmp=$$(mktemp -d) && trap 'rm -rf "$$tmp"' EXIT && \
@@ -92,20 +111,24 @@ build:
 run:
 	go run $(PKG) serve
 
-test-unit:
-	go test -short -race ./...
+test: ## every test, on in-memory Postgres and Redis (no Docker)
+	go test ./...
 
-test: need-docker ## unit + integration (testcontainers)
-	go test -race ./...
+test-integration: need-docker ## the TestContract tests against real Postgres and Redis
+	go test -race -tags integration -run '^TestContract' ./...
 
-lint: need-golangci-lint
-	golangci-lint run ./...
+test-race: need-docker ## every test with the race detector, after changing concurrent code
+	go test -race -tags integration ./...
 
-fmt: need-golangci-lint ## gofumpt + goimports + golines, configured in .golangci.yml
-	golangci-lint fmt ./...
+lint: need-vxc ## both build variants: the testkit has one file per variant
+	$(VXC_DIR)/vxlint -config vxc.yml .
+	$(VXC_DIR)/vxlint -config vxc.yml -tags integration .
 
-fmt-check: need-golangci-lint ## CI: fail if formatting would change anything (prints the diff)
-	golangci-lint fmt --diff ./...
+fmt: need-vxc ## gofumpt + goimports + golines, configured in vxc.yml
+	$(VXC_DIR)/vxfmt -config vxc.yml -w $(GO_DIRS)
+
+fmt-check: need-vxc ## CI: fail if formatting would change anything (names the files)
+	$(VXC_DIR)/vxfmt -config vxc.yml -check $(GO_DIRS)
 
 migrate-up:
 	go run $(PKG) migrate up
@@ -136,7 +159,7 @@ service credentials in `compose.yaml`.
 Every target fails fast with a one-line, actionable message instead of a stack
 of tool output:
 
-- `need-docker`, `need-golangci-lint`, `need-node` are prerequisites of the
+- `need-docker`, `need-vxc`, `need-node` are prerequisites of the
   targets that use those tools and print an install link when the tool is
   missing (or Docker isn't running).
 - `make migration` without `name=` prints its usage.
@@ -151,33 +174,97 @@ config file. `generate-bruno` needs Node (for `npx`) locally and in CI.
 new generated files nobody committed (a new operation adds a Bruno request
 file).
 
-## golangci-lint v2
+## vxlint and vxfmt
 
-`.golangci.yml`
+[vxc](https://vxc.versatile.sh) is a suite of Go tools: `vxlint` reports what
+golangci-lint reports, and `vxfmt` formats like gofumpt, goimports and golines in
+one pass. One file, `vxc.yml`, configures both.
+
+`vxc.yml`
 
 ```yaml
-version: "2"
-run:
-  timeout: 5m
-linters:
-  default: standard # errcheck, govet, ineffassign, staticcheck, unused
-  enable:
+# yaml-language-server: $schema=https://raw.githubusercontent.com/versatile-sh/vxc/v0.6.1/docs/vxc.schema.json
+lint:
+  rules: # vxlint's own style rules; the analyzers below cover this stack
+    doc-comment: "off"
+    adr-ref: "off"
+    clock-seam: "off"
+    env-root: "off"
+    layout: "off"
+    no-init: "off"
+    forbid-call: "off"
+    deny-import: "off"
+    silent-skip: "off"
+  typed: # the standard linters, every govet pass except fieldalignment and shadow, and the extras
+    - appends
+    - asmdecl
+    - assign
+    - atomic
+    - atomicalign
     - bodyclose
+    - bools
+    - buildtag
+    - cgocall
+    - composites
     - contextcheck
-    - forbidigo
+    - copylocks
+    - deepequalerrors
+    - defers
+    - directive
+    - errcheck
     - errorlint
+    - errorsas
+    - findcall
+    - forbidigo
+    - framepointer
     - gocritic
     - gosec
+    - hostport
+    - httpmux
+    - httpresponse
+    - ifaceassert
+    - ineffassign
+    - inline
+    - loopclosure
+    - lostcancel
+    - nilfunc
+    - nilness
     - noctx
+    - printf
+    - reflectvaluecompare
     - revive
+    - shift
+    - sigchanyzer
+    - slog
+    - sortslice
     - sqlclosecheck
-  settings:
+    - staticcheck
+    - stdmethods
+    - stdversion
+    - stringintconv
+    - structtag
+    - testinggoroutine
+    - tests
+    - timeformat
+    - unmarshal
+    - unreachable
+    - unsafeptr
+    - unused
+    - unusedresult
+    - unusedwrite
+    - waitgroup
+  typed-options:
+    errcheck:
+      exclude-functions: [fmt.Fprint, fmt.Fprintf, fmt.Fprintln]
     forbidigo:
       analyze-types: true # match on the real package path, not the import alias
       forbid:
         # Concurrency: no hand-rolled locking.
         - pattern: ^sync\.(Mutex|RWMutex|Map)$
-          msg: use xsync.Map/xsync.Counter (github.com/puzpuzpuz/xsync/v4) or sync/atomic; xsync.RBMutex if a lock is unavoidable
+          msg: use xsync.Map/xsync.Counter (github.com/puzpuzpuz/xsync/v4) or sync/atomic
+        - pattern: ^xsync\..*Mutex.*$
+          pkg: ^github\.com/puzpuzpuz/xsync/v4$
+          msg: no mutexes, xsync's included; use xsync.Map/xsync.Counter or sync/atomic
         # Logging: zap only, through logger.From(ctx) or the injected *zap.Logger.
         - pattern: ^(log|slog)\.
           pkg: ^log(/slog)?$
@@ -229,48 +316,52 @@ linters:
         - pattern: .*
           pkg: ^github\.com/(gomodule/redigo|redis/rueidis|valkey-io/valkey-go)
           msg: the Redis client is github.com/redis/go-redis/v9
-        # Tests: mockery testify mocks; no sleeping.
+        # Tests: in-memory doubles; no call-expectation mocks; no sleeping.
         - pattern: .*
           pkg: ^(go\.uber\.org/mock|github\.com/golang/mock|github\.com/ovechkin-dm/mockio)
-          msg: mocks are mockery testify mocks in gen/go/<pkg>mocks (testing.md)
+          msg: test on the in-memory doubles and assert results (testing.md)
         - pattern: ^time\.Sleep$
           msg: wait on a channel, context or timer; tests poll a condition instead of sleeping
-    govet:
-      enable-all: true
-      disable: [fieldalignment, shadow]
-    errcheck:
-      exclude-functions: [fmt.Fprint, fmt.Fprintf, fmt.Fprintln]
     revive:
       rules:
         - name: exported
           disabled: true # features export many self-explanatory types
+    staticcheck: {}
   exclusions:
-    generated: strict # skips gen/ (files carry "Code generated ... DO NOT EDIT")
-    rules:
-      - path: _test\.go
-        linters: [gosec, noctx, bodyclose, errcheck]
-formatters:
+    - path: _test\.go
+      linters: [gosec, noctx, bodyclose, errcheck]
+  uniq-by-line: false # report every finding, also several on one line
+  max-same-issues: 0
+  max-issues-per-linter: 0
+  generated: strict # skips gen/ (files carry "Code generated ... DO NOT EDIT")
+fmt:
   enable:
     - gofumpt
     - goimports
     - golines
   settings:
+    gofumpt:
+      ignore-go-mod: true
     goimports:
       local-prefixes: [example.com/acme/taskmanager]
     golines:
-      max-len: 100 # golines default; splits long signatures, calls and literals
+      max-len: 100 # splits long signatures, calls and literals
   exclusions:
     generated: strict # never reformat gen/: make generate owns it
 ```
 
-`exclusions.generated: strict` (for linters and formatters) skips everything
-under `gen/`. Fix findings rather than adding `//nolint`; when a nolint is right
-(jitter uses `math/rand`), name the linter and the reason.
+`generated: strict` (for lint and format) skips everything under `gen/`. Fix
+findings rather than adding `//nolint`; when a nolint is right (jitter uses
+`math/rand`), name the linter and the reason.
+
+An existing service that still has a `.golangci.yml` switches in one change:
+`vxc migrate -write` writes the `vxc.yml`, then delete the old file and every call
+to golangci-lint. Don't keep both.
 
 ### Formatting
 
-Formatting is golangci-lint v2's `fmt` command running three formatters, so the
-editor, `make fmt` and CI share one config and one tool version:
+`vxfmt` runs three formatters in one pass, so `make fmt` and CI share one config
+and one tool version:
 
 | Formatter | Does |
 | --- | --- |
@@ -278,13 +369,9 @@ editor, `make fmt` and CI share one config and one tool version:
 | `goimports` | adds/removes imports; groups stdlib, third-party, then `example.com/acme/taskmanager` |
 | `golines` | splits lines over 100 columns at calls, signatures and composite literals; aligns struct tags |
 
-- `make fmt` rewrites files. Run it before committing; point the editor's
-  format-on-save at `golangci-lint fmt` (or gopls with `gofumpt: true` and run
-  `make fmt` before pushing).
-- `make fmt-check` prints the diff and exits non-zero if anything would change.
-  CI runs it.
-- `make lint` also fails on unformatted files, but names one formatter per file
-  without a diff; `make fmt-check` shows the full diff, so CI runs both.
+- `make fmt` rewrites files. Run it before committing.
+- `make fmt-check` names the files that would change and exits non-zero. `make
+  lint` doesn't check formatting, so CI runs both.
 - golines can't split long strings, identifiers or comments: lines over 100
   columns are allowed when nothing can be split.
 - golines moves a trailing comment to the end of the split statement. Keep
@@ -300,7 +387,7 @@ methods (`(*gorm.DB).Save`).
 
 | Banned | Use instead | Why |
 | --- | --- | --- |
-| `sync.Mutex`, `sync.RWMutex`, `sync.Map` | `xsync.Map`, `xsync.Counter` ([`github.com/puzpuzpuz/xsync/v4`](https://github.com/puzpuzpuz/xsync)), `sync/atomic` types; `xsync.RBMutex` if a lock is unavoidable | no hand-rolled locking |
+| `sync.Mutex`, `sync.RWMutex`, `sync.Map`, `xsync.RBMutex` | `xsync.Map`, `xsync.Counter` ([`github.com/puzpuzpuz/xsync/v4`](https://github.com/puzpuzpuz/xsync)), `sync/atomic` types | no locks to hold too long or forget |
 | `log`, `log/slog`, `fmt.Print*`, `print`/`println`, logrus, zerolog, go-kit/log, apex/log | `logger.From(ctx)` / injected `*zap.Logger`; CLI output via `cmd.OutOrStdout()` | one structured, correlated log stream |
 | `zap.L`, `zap.S`, `(*zap.Logger).Sugar` | `logger.From(ctx)`, structured fields | request correlation, no printf-style logs |
 | `encoding/json`, json-iterator, goccy/go-json | `sonic.Marshal` / `sonic.Unmarshal` | one JSON engine (Fiber and cache already use sonic) |
@@ -311,7 +398,7 @@ methods (`(*gorm.DB).Save`).
 | `(*gorm.DB).Save` | `Model(m).Select(cols...).Updates(m)` + `RowsAffected` | `Save` silently re-inserts deleted rows |
 | `uuid.New`, `uuid.NewRandom`, `uuid.NewString` | `db.Base` / `uuid.NewV7` | time-ordered IDs |
 | redigo, rueidis, valkey-go | `github.com/redis/go-redis/v9` | one Redis client |
-| `go.uber.org/mock`, `github.com/golang/mock`, mockio | mockery testify mocks in `gen/go/<pkg>mocks` | one mock style |
+| `go.uber.org/mock`, `github.com/golang/mock`, mockio | the in-memory doubles behind `testkit`; a small stub that overrides one method for a failure (testing.md) | tests check results, not calls |
 | `time.Sleep` | channels, `context`, `time.After`/`time.NewTimer`; tests wait on a condition | sleeps hide races and slow tests |
 
 Rules:
@@ -323,9 +410,6 @@ Rules:
   needs the same justification.
 - Libraries used internally (singleflight's mutex, kin-openapi's
   `encoding/json`) are fine: forbidigo only checks this module's code.
-- golangci-lint prints one issue per line by default, so a forbidigo hit can
-  hide behind another linter's issue on the same line. Fix what is shown and run
-  again, or use `golangci-lint run --uniq-by-line=false`.
 - When the stack changes (another JSON engine, a second logger), update this
   table and the `forbidigo` block together.
 
@@ -441,6 +525,7 @@ up -d --build` when default ports are taken. The `migrate` service runs before
 ## CI
 
 1. `make check-generated` (gen/ is current; needs Go and Node)
-2. `make fmt-check` and `make lint`
-3. `make test` (needs Docker for testcontainers)
-4. `docker build .`
+2. `make tools`, then `make fmt-check` and `make lint`
+3. `make test` (in-memory, no Docker)
+4. `make test-integration` (needs Docker for testcontainers)
+5. `docker build .`

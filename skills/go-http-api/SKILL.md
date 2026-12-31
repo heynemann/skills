@@ -25,8 +25,8 @@ interfaces, idioms), use `skill://golang-pro`.
 | Schema | goose SQL migrations embedded in the binary, `migrate` subcommand (cobra) | [migrations.md](references/migrations.md) |
 | Cache, rate limit | go-redis v9, repository decorator, singleflight, fail-open; `redis_rate` GCRA | [redis.md](references/redis.md) |
 | Metrics, traces | Prometheus `client_golang`; OpenTelemetry with `autoexport` | [observability.md](references/observability.md) |
-| Tests | testify + mockery, testcontainers with a template DB, fxtest + `app.Test` | [testing.md](references/testing.md) |
-| Build, lint, format, run | `go tool`, Makefile, golangci-lint v2 (lint, forbidigo stack rules, gofumpt/goimports/golines), distroless Docker, compose | [tooling.md](references/tooling.md) |
+| Tests | testify on in-memory Postgres (pgmem) and Redis (miniredis), fxtest + `app.Test`; contract tests repeat on testcontainers | [testing.md](references/testing.md) |
+| Build, lint, format, run | `go tool`, Makefile, `vxlint` (lint, forbidigo stack rules) and `vxfmt` (gofumpt/goimports/golines), distroless Docker, compose | [tooling.md](references/tooling.md) |
 | Auth (opt-in) | JWT bearer via JWKS, enforced through spec `security` | [auth.md](references/auth.md) |
 | Manual API testing | Bruno collection generated from the spec into `gen/bruno` | [bruno.md](references/bruno.md) |
 
@@ -45,9 +45,8 @@ JSON but sonic, no `os.Getenv`, no global Prometheus registry, no
    rejects requests that don't match it before any handler runs, so handlers
    never re-check shape. Handlers return only the responses the spec declares.
 2. **Generated code goes in `gen/` only** (`gen/go/<feature>api`,
-   `gen/go/httpapi`, `gen/go/<feature>mocks`, `gen/bruno`). It is committed and
-   never edited by hand. Run `make generate` after every change to the spec or
-   to an interface.
+   `gen/go/httpapi`, `gen/bruno`). It is committed and never edited by hand. Run
+   `make generate` after every change to the spec.
 3. **Features wire themselves.** `internal/<feature>/module.go` provides the
    repository, service and handler, and registers routes through
    `httpserver.AsRoutes`. Turning a feature on means adding `<feature>.Module`
@@ -84,12 +83,12 @@ first feature with its operations. Then work through the steps in order. Each
 step has a done-condition; don't start the next step until it holds.
 
 1. **Module, tools and Makefile** ([tooling.md](references/tooling.md)): run
-   `go mod init`, then `go mod edit -go=1.27`, then add the `go get -tool` lines
-   for oapi-codegen and mockery. Add the Makefile now; step 3 needs
-   `make generate-api`. Node must be installed: `make generate-bruno` runs
+   `go mod init`, then `go mod edit -go=1.27`, then add the `go get -tool` line
+   for oapi-codegen. Add the Makefile now (step 3 needs `make generate-api`) and
+   run `make tools`. Node must be installed: `make generate-bruno` runs
    pinned tools through `npx`.
-   *Done:* `go tool oapi-codegen -version` and `go tool mockery version` both
-   print a version.
+   *Done:* `go tool oapi-codegen -version` prints a version and `make need-vxc`
+   exits 0.
 2. **Platform packages.** Create
    `internal/platform/{config,logger,otel,metrics,db,redisx,cache,ratelimit,admin,problem,pagination,httpserver}`
    and `platform.go`, taking the code from config.md, logging.md,
@@ -113,13 +112,12 @@ step has a done-condition; don't start the next step until it holds.
    *Done:* `go build ./...` succeeds.
 5. **First feature:** follow Workflow B.
 6. **Test kit** ([testing.md](references/testing.md)): write
-   `internal/testkit/{testkit,main}.go` and `.mockery.yml`, then run
-   `go mod tidy`.
-7. **Tooling** ([tooling.md](references/tooling.md)): add `.golangci.yml`, the
+   `internal/testkit/{testkit,memory,containers}.go`, then run `go mod tidy`.
+7. **Tooling** ([tooling.md](references/tooling.md)): add `vxc.yml`, the
    Dockerfile, `.dockerignore`, `compose.yaml` and `.gitignore`. Write the
    README: a Run section that is exactly `make deps-up`, `make migrate-up`,
-   `make run`, the endpoints, the dev commands (`make generate/fmt/lint/test`),
-   and the env var table (config.md).
+   `make run`, the endpoints, the dev commands (`make tools`, then `make
+   generate/fmt/lint/test/test-integration`), and the env var table (config.md).
 8. **Verify:** pass the gate below.
 
 ## Workflow B: add a feature, resource or endpoint
@@ -151,13 +149,12 @@ whatever doesn't change.
      and `NewRoutes`.
    - `module.go`: provides the above, plus `fx.Decorate(NewCachedRepository)` if
      reads are hot ([redis.md](references/redis.md)).
-5. **Wire it:** add `<feature>.Module` to `internal/app/app.go`. Add the
-   `Repository` interface to `.mockery.yml`, then run `make generate-mocks`.
+5. **Wire it:** add `<feature>.Module` to `internal/app/app.go`.
 6. **Tests** ([testing.md](references/testing.md)), all in
    `package <feature>_test`:
    - `main_test.go`
-   - service unit tests for each rule
-   - a repository test for each translated error
+   - a service test for each rule, on the in-memory database
+   - a `TestContract…` repository test for each translated error
    - an API test per operation covering the happy path and its main error
 7. **Metrics or spans** for business events, only if the feature needs them
    ([observability.md](references/observability.md)).
@@ -170,8 +167,10 @@ Work is done only when all of these hold:
 - `make generate` leaves `git diff -- gen/` limited to the changes you intended.
   In CI, `make check-generated` passes.
 - `make fmt` has been run and `make fmt-check` exits 0 (no diff).
-- `make lint` reports `0 issues`.
-- `make test` passes. It needs Docker for testcontainers.
+- `make lint` exits 0 with no findings.
+- `make test` passes. It runs in memory and needs no Docker.
+- `make test-integration` passes: the contract tests against real Postgres and
+  Redis in containers. After changing concurrent code, `make test-race` too.
 - Clean-shell run, after scaffolding or any change to the Makefile, config or
   startup: in a shell with nothing exported
   (`env -i HOME="$HOME" PATH="$PATH" bash`), run the README's Run commands
